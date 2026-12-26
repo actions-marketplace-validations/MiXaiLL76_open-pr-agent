@@ -21,9 +21,18 @@ open-pr-agent reads the JSONL event stream, keeps the text of the final assistan
 message and reports usage from `step-finish` events. An error event fails the
 run. The output format is defined by the task prompt.
 
-While opencode runs, open-pr-agent logs progress every 10 seconds. Token counts sum
-the completed steps; until usage arrives, the log shows elapsed time and step
-count.
+While opencode runs, open-pr-agent logs progress every 10 seconds. The log shows
+elapsed time and completed steps. When OpenCode reports usage, the log includes
+cumulative token counts, including cache reads (`cache`) and nonzero cache writes
+(`cache_write`) when available.
+
+During MCP-backed reviews, the agent checks its remaining time with
+`pr_result_check_time` between batches of investigation. At 60% of the review
+budget it narrows its investigation, at 80% it prepares the final review, and
+at 95% it is instructed to submit the verified findings immediately.
+Thresholds use the effective `OPENCODE__TIMEOUT_SECONDS` value. The agent
+receives the current reminder at its next check, so a long model response can
+delay delivery.
 
 ## The pr-reviewer agent
 

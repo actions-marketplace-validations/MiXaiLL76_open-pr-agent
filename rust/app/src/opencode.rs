@@ -490,8 +490,10 @@ impl OpenCodeHandler {
         let prompt = compose_prompt(prompt, file_map, self.settings.file_map_in_prompt);
         let timeout = Duration::from_secs(self.settings.timeout_seconds);
         let started = Instant::now();
+        let review_destination =
+            Some((destination.as_path(), std::time::SystemTime::now(), timeout));
         let mut result =
-            self.run_session(worktree, session_id, &prompt, timeout, Some(&destination));
+            self.run_session(worktree, session_id, &prompt, timeout, review_destination);
         let needs_submission = match &result {
             Ok(_) => !destination.exists(),
             Err(error) => error.0.contains(LATE_STREAM_CONTENT),
@@ -516,7 +518,7 @@ impl OpenCodeHandler {
                 session_id,
                 "Submit the complete review now by calling pr_result_save_result with the findings already collected.",
                 remaining,
-                Some(&destination),
+                review_destination,
             ).map(|mut reply| { reply.usage.merge(prior_usage); reply });
         }
         let mut reply = result?;
@@ -538,17 +540,15 @@ impl OpenCodeHandler {
         session_id: &str,
         prompt: &str,
         timeout: Duration,
-        review_destination: Option<&Path>,
+        review_destination: Option<(&Path, std::time::SystemTime, Duration)>,
     ) -> Result<AgentReply, OpenCodeError> {
         let (mut command, _engine_config, _config_home) =
             configured_opencode_command(&self.settings.binary)?;
-        if let Some(destination) = review_destination {
-            let config =
-                crate::review_mcp::engine_config(destination, worktree).map_err(|error| {
-                    OpenCodeError::runtime(format!(
-                        "cannot configure the review MCP server: {error}"
-                    ))
-                })?;
+        if let Some((destination, started, budget)) = review_destination {
+            let config = crate::review_mcp::engine_config(destination, worktree, started, budget)
+                .map_err(|error| {
+                OpenCodeError::runtime(format!("cannot configure the review MCP server: {error}"))
+            })?;
             command.env("OPENCODE_CONFIG_CONTENT", config.to_string());
         }
         command
@@ -571,7 +571,7 @@ impl OpenCodeHandler {
 
         let started = Instant::now();
         let output = run_with_timeout(command, timeout);
-        if let Some(destination) = review_destination {
+        if let Some((destination, _, _)) = review_destination {
             crate::review_mcp::relay_diagnostics(destination, session_id);
         }
         match output.map_err(|e| OpenCodeError::runtime(format!("failed to run opencode: {e}")))? {
@@ -1094,6 +1094,8 @@ fn is_executable(path: &str) -> bool {
 struct EngineProgress {
     steps: u64,
     input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
     output: Option<u64>,
     reasoning: Option<u64>,
 }
@@ -1104,16 +1106,15 @@ impl EngineProgress {
             return;
         }
         self.steps += 1;
-        let tokens = event.get("part").unwrap_or(event).get("tokens");
-        for (total, kind) in [
-            (&mut self.input, "input"),
-            (&mut self.output, "output"),
-            (&mut self.reasoning, "reasoning"),
+        let tokens = &event.get("part").unwrap_or(event)["tokens"];
+        for (total, count) in [
+            (&mut self.input, &tokens["input"]),
+            (&mut self.cache_read, &tokens["cache"]["read"]),
+            (&mut self.cache_write, &tokens["cache"]["write"]),
+            (&mut self.output, &tokens["output"]),
+            (&mut self.reasoning, &tokens["reasoning"]),
         ] {
-            if let Some(count) = tokens
-                .and_then(|tokens| tokens.get(kind))
-                .and_then(Value::as_u64)
-            {
+            if let Some(count) = count.as_u64() {
                 *total = Some(total.unwrap_or(0).saturating_add(count));
             }
         }
@@ -1122,8 +1123,10 @@ impl EngineProgress {
     fn log(&self, phase: &str, elapsed: Duration) {
         let mut counts = Vec::new();
         for (kind, count) in [
-            ("input", self.input),
-            ("output", self.output),
+            ("in", self.input),
+            ("cache", self.cache_read),
+            ("out", self.output),
+            ("cache_write", self.cache_write.filter(|&count| count > 0)),
             ("reasoning", self.reasoning),
         ] {
             if let Some(count) = count {
@@ -1431,8 +1434,12 @@ fn parse_agent_events(stdout: &[u8], require_text: bool) -> Result<AgentReply, O
                 if part["tool"].as_str() == Some("read")
                     && part.pointer("/state/status").and_then(Value::as_str) == Some("completed")
                     && let Some(path) = part
-                        .pointer("/state/input/filePath")
+                        .pointer("/state/input/path")
                         .and_then(Value::as_str)
+                        .or_else(|| {
+                            part.pointer("/state/input/filePath")
+                                .and_then(Value::as_str)
+                        })
                 {
                     reply.usage.opened_files.insert(PathBuf::from(path));
                 }
@@ -1563,13 +1570,20 @@ mod tests {
         let mut progress = EngineProgress::default();
         for event in [
             serde_json::json!({"type":"step_start","part":{"tokens":{"input":900}}}),
-            serde_json::json!({"type":"step_finish","part":{"tokens":{"input":10,"output":4}}}),
-            serde_json::json!({"part":{"type":"step-finish","tokens":{"input":20}}}),
+            serde_json::json!({"type":"step_finish","part":{"tokens":{
+                "input":10,"output":4,"cache":{"read":0,"write":8}
+            }}}),
+            serde_json::json!({"part":{"type":"step-finish","tokens":{
+                "input":20,"cache":{"read":15,"write":0}
+            }}}),
+            serde_json::json!({"type":"step_finish","tokens":{"cache":{"read":5}}}),
         ] {
             progress.observe(&event);
         }
-        assert_eq!(progress.steps, 2);
+        assert_eq!(progress.steps, 3);
         assert_eq!(progress.input, Some(30));
+        assert_eq!(progress.cache_read, Some(20));
+        assert_eq!(progress.cache_write, Some(8));
         assert_eq!(progress.output, Some(4));
         assert_eq!(progress.reasoning, None);
     }
@@ -1660,6 +1674,22 @@ esac
         );
         let reply = parse_agent_reply(stream.as_bytes()).unwrap();
         assert_eq!(reply.text, "review:\n  relevant_tests: No");
+    }
+
+    #[test]
+    fn records_successful_reads_from_current_and_legacy_events() {
+        let stream = concat!(
+            r#"{"type":"tool_use","part":{"tool":"read","state":{"status":"completed","input":{"path":"src/new.rs"}}}}"#,
+            "\n",
+            r#"{"type":"tool_use","part":{"tool":"read","state":{"status":"completed","input":{"filePath":"src/old.rs"}}}}"#,
+            "\n",
+            r#"{"type":"tool_use","part":{"tool":"read","state":{"status":"error","input":{"path":"src/missing.rs"}}}}"#,
+        );
+        let reply = parse_agent_events(stream.as_bytes(), false).unwrap();
+        assert_eq!(
+            reply.usage.opened_files,
+            [PathBuf::from("src/new.rs"), PathBuf::from("src/old.rs")].into()
+        );
     }
 
     #[test]
